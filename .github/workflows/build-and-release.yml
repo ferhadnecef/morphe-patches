@@ -1,0 +1,82 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Test and Build Bundle
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew :patches:test :patches:buildAndroid :patches:generatePatchesList --no-configuration-cache --console=plain
+
+      - name: Dump failed test reports
+        if: failure()
+        run: |
+          for f in patches/build/test-results/test/TEST-*.xml; do
+            if grep -q "<failure" "$f"; then
+              echo "=== $f ==="
+              cat "$f"
+            fi
+          done
+
+      - name: Get version and update bundle manifest
+        id: version
+        run: |
+          VERSION=$(grep '^version =' gradle.properties | cut -d '=' -f 2 | tr -d ' ')
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          CREATED_AT=$(date -u +"%Y-%m-%dT%H:%M:%S")
+          cat > patches-bundle.json <<EOF
+          {
+            "created_at": "${CREATED_AT}",
+            "description": "Android patches for 250+ apps with Morphe (forked from hxreborn/morphe-patches).",
+            "download_url": "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/patches-${VERSION}.mpp",
+            "signature_download_url": "",
+            "version": "${VERSION}"
+          }
+          EOF
+          ls -la patches/build/libs/
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: Morphe Patches v${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          files: |
+            patches/build/libs/*.mpp
+            patches-list.json
+            patches-bundle.json
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit updated bundle manifest
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add patches-bundle.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update patches-bundle.json to v${{ steps.version.outputs.version }} [skip ci]"
+            git push
+          fi
